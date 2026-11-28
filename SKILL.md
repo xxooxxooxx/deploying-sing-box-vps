@@ -1,6 +1,6 @@
 ---
 name: deploying-sing-box-vps
-description: Use when installing, configuring, deploying, or troubleshooting a sing-box server on a VPS (Shadowsocks + ShadowTLS, Hysteria2 with port hopping, VLESS-XTLS-Vision), including certificate discovery, firewall/iptables checks, systemd service setup, and Shadowrocket QR codes. 触发词：VPS 安装 sing-box、sing-box 服务端、三合一入站、ShadowTLS、hysteria2 端口跳跃、VLESS Vision、证书、iptables、systemd、小火箭二维码。
+description: Use when installing, configuring, deploying, or troubleshooting a sing-box server on a VPS (Shadowsocks + ShadowTLS, Hysteria2 with port hopping, VLESS-XTLS-Vision), including certificate discovery, firewall/iptables checks, systemd service setup, running-identity hardening (DynamicUser, least privilege), and Shadowrocket QR codes. 触发词：VPS 安装 sing-box、sing-box 服务端、三合一入站、ShadowTLS、hysteria2 端口跳跃、VLESS Vision、证书、iptables、systemd、小火箭二维码、服务降权、DynamicUser、最小权限、非 root 运行。
 ---
 
 # Deploying sing-box on a VPS
@@ -428,6 +428,111 @@ EOF
 '
 ```
 
+### 7b. 运行身份与最小权限
+
+上面第 7 步的 unit 默认以 root 运行。sing-box 的入站端口全部 >1024，**不需要任何 capability**，降到非特权身份即可，配置内容一个字都不用改。
+
+三种方案，按「私钥保护到什么程度」选：
+
+| 方案 | unit 关键行 | 文件授权 | 代价 |
+|---|---|---|---|
+| **A. 动态用户**（最小改动） | `DynamicUser=yes`<br>`SupplementaryGroups=<固定组>` | 属组改为固定组，`640`/`750` | 要改目录与配置文件的属组、权限 |
+| B. 固定系统用户 | `User=sing-box`<br>`Group=sing-box` | `chown -R sing-box:sing-box` | 需要一个常驻系统账号 |
+| C. 动态用户 + 凭据 | `DynamicUser=yes`<br>`LoadCredential=cert.pem:/etc/sing-box/cert.pem`<br>`LoadCredential=priv.key:/etc/sing-box/priv.key` | 文件保持 `600 root` | `config.json` 里两个证书路径要改成 `$CREDENTIALS_DIRECTORY/...` |
+
+**A 是默认选择**；只有「私钥连组都不可读」是硬要求时才用 C。
+
+#### 动态用户的文件授权（A 方案）
+
+动态 UID 每次启动都可能不同（`getent passwd sing-box` 会在 61184–65519 之间变），**chown 授权无效**。改为固定组 + 组可读：
+
+```bash
+on_vps '
+  getent group sing-box-cert >/dev/null || groupadd --system sing-box-cert
+  chgrp -R sing-box-cert /etc/sing-box
+  chmod 750 /etc/sing-box
+  chmod 640 /etc/sing-box/config.json /etc/sing-box/priv.key
+  # 服务不读的文件保持 600 root：secrets.env / handshake-sni / config.json.keep
+  stat -c "%a %U:%G %n" /etc/sing-box /etc/sing-box/*
+'
+```
+
+**组名不能叫 `sing-box`。** `DynamicUser=yes` 会用服务名同时分配动态 user 与动态 group；若已存在同名静态组，分配失败，服务以 `217/USER` 反复重启，日志里**不写原因**。换个名字（如 `sing-box-cert`）即可。
+
+#### 改 unit
+
+```bash
+on_vps '
+  cp -a /etc/systemd/system/sing-box.service /root/sing-box.service.bak.$(date +%s)
+  grep -q "^DynamicUser=" /etc/systemd/system/sing-box.service || \
+    sed -i "/^\[Service\]$/a DynamicUser=yes\nSupplementaryGroups=sing-box-cert" \
+      /etc/systemd/system/sing-box.service
+  systemctl daemon-reload
+  systemctl restart sing-box
+  sleep 3; systemctl is-active sing-box
+  ps -o user,pid,args -p $(systemctl show sing-box -p MainPID --value) --no-headers
+'
+```
+
+`DynamicUser=yes` 隐式带入 `ProtectSystem=strict`、`NoNewPrivileges=yes`、`PrivateTmp=yes`、`RemoveIPC=yes`、`ProtectHome=read-only`——**整个文件系统对服务只读**。当前配置不落盘，无影响；将来若加 `cache_file`、外部 UI、写日志文件，必须补 `StateDirectory=sing-box` 或 `ReadWritePaths=`，否则会以写失败启动。
+
+#### 验收（不能只看端口）
+
+`is-active` 通过、端口在听，**不等于证书正确加载**。两道必做：
+
+**① 负向对照**——去掉授权后服务必须起不来，否则说明它压根没用你以为的那条路径：
+
+```bash
+on_vps '
+  mkdir -p /opt/sbprobe && chmod 755 /opt/sbprobe
+  cat > /opt/sbprobe/hy2.json <<JSON
+{ "log": { "level": "debug" },
+  "inbounds": [{ "type": "hysteria2", "listen": "127.0.0.1", "listen_port": 13096,
+    "users": [{ "name": "user", "password": "probe-only" }],
+    "tls": { "enabled": true, "server_name": "<TLS_SNI>",
+             "certificate_path": "/etc/sing-box/cert.pem",
+             "key_path": "/etc/sing-box/priv.key", "alpn": ["h3"] } }],
+  "outbounds": [{ "type": "direct" }] }
+JSON
+  chmod 644 /opt/sbprobe/hy2.json
+  systemd-run --unit=sbprobe --property=DynamicUser=yes \
+    /usr/local/bin/sing-box run -c /opt/sbprobe/hy2.json
+  sleep 3; systemctl is-active sbprobe || true
+  journalctl -u sbprobe --no-pager | grep -i "permission denied" || echo "(没有 denied，说明授权过宽)"
+  systemctl reset-failed sbprobe; rm -rf /opt/sbprobe
+'
+```
+
+期望 `failed` + `FATAL ... read certificate: open /etc/sing-box/cert.pem: permission denied`。拦截点通常是 `750` 的**目录**，不是文件本身。
+
+**② SPKI 钉死端到端**——用 sing-box 自己当 Hysteria2 客户端，把服务端证书公钥钉死，再故意用错值反证：
+
+```bash
+SPKI=$(on_vps 'openssl x509 -in /etc/sing-box/cert.pem -pubkey -noout \
+  | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64')
+```
+
+客户端起一个 `mixed` 入站 + 一个 `hysteria2` 出站，`tls` 里写 `"certificate_public_key_sha256": ["$SPKI"]`（`server_name` 用 `TLS_SNI`，`alpn: ["h3"]`），然后：
+
+```bash
+curl -sS -x http://127.0.0.1:18080 --max-time 20 https://api.ipify.org   # 应返回 VPS 公网 IP
+```
+
+把 SPKI 换成错值再跑一次，客户端必须报 `unrecognized remote public key: <真实SPKI>`——**报错里打印的正是服务端实际出示的公钥**，这就是「证书真的被加载」的硬证据。自签证书下钉 SPKI 比 `insecure: true` 强得多：后者只证明握手能通，前者同时验证了证书内容。
+
+#### 回滚
+
+```bash
+on_vps '
+  systemctl stop sing-box
+  B=$(ls -1t /root/sing-box.service.bak.* 2>/dev/null | head -1)
+  [ -n "$B" ] && cp -a "$B" /etc/systemd/system/sing-box.service
+  chmod 700 /etc/sing-box; chgrp -R root /etc/sing-box
+  chmod 600 /etc/sing-box/config.json /etc/sing-box/priv.key
+  systemctl daemon-reload && systemctl start sing-box
+'
+```
+
 ### 8. 防火墙与端口跳跃
 
 先看现状，再放行，最后持久化。若 `nat PREROUTING` 里已有 Docker 规则，跳跃 REDIRECT 必须插到链首（`iptables -t nat -I PREROUTING 1 ...`），否则会被 Docker 规则先吃掉；`ufw` / `firewalld` 处于 active 时优先用它们放行，不要混用裸 iptables。
@@ -532,7 +637,9 @@ on_vps '
 '
 ```
 
-`timedatectl` 应显示 `System clock synchronized: yes`；若 NTP 不通，先放行 UDP 123。从外部验证 TCP 端口——**必须在另一台机器上做**，`SB_MODE=local` 时不能在 VPS 自己身上测（回环结论无效）：
+`timedatectl` 应显示 `System clock synchronized: yes`；若 NTP 不通，先放行 UDP 123。
+
+若做过 7b 降权，还须补跑 7b 的两道验收（负向对照 + SPKI 钉死）——`is-active` 与端口在听**不构成**「证书已正确加载」的证据。从外部验证 TCP 端口——**必须在另一台机器上做**，`SB_MODE=local` 时不能在 VPS 自己身上测（回环结论无效）：
 
 ```bash
 # 端口按变量表替换
@@ -592,14 +699,20 @@ on_vps '
 | 在 VPS 上跑却仍按 SSH 写命令 | 第 0 步会先判定 `SB_MODE`；误判时 `export SB_MODE=local` 强制覆盖 |
 | 新开终端后 `on_vps: command not found` | `on_vps`/`push`/`fetch` 是 shell 会话级函数，重跑第 0 步 |
 | `SB_MODE=local` 时在 VPS 上自测端口 | 回环结论无效，外部可达性必须换一台机器验 |
+| 降权后服务以 `217/USER` 反复重启，日志无原因 | `DynamicUser=yes` 用服务名分配动态组；同名静态组导致分配失败。静态组改名（如 `sing-box-cert`） |
+| 动态用户读不到证书 | 动态 UID 每次不同，`chown` 无效；用固定组 + `SupplementaryGroups=` + `640`/`750`，或 `LoadCredential=` |
+| 降权后只查 `is-active` 和端口就收工 | 端口在听与证书是否加载无关；必须跑负向对照 + SPKI 钉死端到端（见 7b） |
+| 降权后加 `cache_file` / 写盘功能启动失败 | `DynamicUser` 隐式 `ProtectSystem=strict`，全盘只读；补 `StateDirectory=` 或 `ReadWritePaths=` |
+| 验收脚本被 `set -e` 静默截断 | `systemctl is-enabled` 对 disabled 返回 1；用 `is-active` 或加 `\|\| true` |
 
 ## 交付物
 
 - `systemctl status sing-box` 正常，开机自启
 - 三个端口监听且外部可达
-- `/etc/sing-box/secrets.env`（600）与 `/etc/sing-box/config.json`（600）
+- `/etc/sing-box/secrets.env`（600）与 `/etc/sing-box/config.json`（600；走 7b A 方案则为 640、属组 `sing-box-cert`）
 - 配置含顶层 `ntp`（`time.apple.com:123`，`interval: 10m`），且 `sing-box check` 通过
 - 三种二维码：`ss-qr.png`、`hy2-qr.png`、`vless-qr.png`（默认一次生成，必须全部存在）
 - 三份链接：`ss-link.txt`、`hy2-link.txt`、`vless-link.txt`（600）
 - `/etc/sing-box/handshake-sni`（600）：第 3b 步随机选定的握手站，重发链接时以它为准
+- 若做过 7b 降权：`ps -o user` 显示非 root，`systemctl show -p DynamicUser` 与 unit 一致，7b 两道验收通过
 - 回滚命令
