@@ -520,6 +520,27 @@ curl -sS -x http://127.0.0.1:18080 --max-time 20 https://api.ipify.org   # 应�
 
 把 SPKI 换成错值再跑一次，客户端必须报 `unrecognized remote public key: <真实SPKI>`——**报错里打印的正是服务端实际出示的公钥**，这就是「证书真的被加载」的硬证据。自签证书下钉 SPKI 比 `insecure: true` 强得多：后者只证明握手能通，前者同时验证了证书内容。
 
+**③ 伪装面（ShadowTLS / REALITY 的握手转发）**——这两者的**数据通路**无法用 sing-box 自测：1.14.x 客户端已移除 `shadow-tls` 插件，用 `plugin: "shadow-tls"` 起客户端会直接 `FATAL plugin not found: shadow-tls`。但它们共有的**握手转发层**可以直接验：用**未认证**的 TLS 客户端打公网端口，应当拿回**握手站的真证书**，而不是自签证书或连接重置。
+
+```bash
+on_vps "SS_PORT=$SS_PORT VLESS_PORT=$VLESS_PORT HANDSHAKE_SNI=$HANDSHAKE_SNI bash -s" <<'EOF'
+for p in $SS_PORT $VLESS_PORT; do
+  echo "--- :$p SNI=$HANDSHAKE_SNI ---"
+  openssl s_client -connect 127.0.0.1:$p -servername "$HANDSHAKE_SNI" -alpn h2 </dev/null 2>&1 \
+    | openssl x509 -noout -subject -issuer
+  openssl s_client -connect 127.0.0.1:$p -servername "$HANDSHAKE_SNI" -alpn h2 </dev/null 2>&1 \
+    | grep -E "Verify return code|ALPN protocol"
+done
+echo "--- 对照：直连 $HANDSHAKE_SNI:443 ---"
+openssl s_client -connect "$HANDSHAKE_SNI":443 -servername "$HANDSHAKE_SNI" </dev/null 2>&1 \
+  | openssl x509 -noout -subject -issuer
+EOF
+```
+
+判定：三处 `subject` / `issuer` 必须**完全一致**，且 `Verify return code: 0`。这不只验证了伪装层，还顺带证明了 **VPS → 握手站的转发链路是通的**——也就是 3b 选站时「从 VPS 可达」那个前提确实成立。若这里返回自签证书或连接被重置，说明握手站不可达或配置里的 `server_name` 与 `handshake.server` 不一致。
+
+注意：Hysteria2 用的是**自己那张自签证书**，与本项无关；本项只看 8443 / 8444。
+
 #### 回滚
 
 ```bash
@@ -535,16 +556,27 @@ on_vps '
 
 ### 8. 防火墙与端口跳跃
 
-先看现状，再放行，最后持久化。若 `nat PREROUTING` 里已有 Docker 规则，跳跃 REDIRECT 必须插到链首（`iptables -t nat -I PREROUTING 1 ...`），否则会被 Docker 规则先吃掉；`ufw` / `firewalld` 处于 active 时优先用它们放行，不要混用裸 iptables。
+端口跳跃是**两件不同的事**，必须分开处理——在 `ufw` 主机上混为一谈是最常见的失败原因：
+
+| | 做什么 | 在哪个表/链 | 谁负责 |
+|---|---|---|---|
+| **过滤** | 允许 / 拒绝包 | `filter` 表 `INPUT` | `ufw` / `firewalld` 或裸 iptables |
+| **改写** | 把 `HY2_HOP_RANGE` 的目的端口改成 `HY2_PORT` | `nat` 表 `PREROUTING` | 只有 iptables/nft，**`ufw` 默认不管** |
+
+`ufw allow $HY2_PORT/udp` 只解决「允许」，**不会**把 24567 改写成 2096。缺 REDIRECT 时，跳跃区间内除主端口外全部静默丢包。
+
+先看现状，再按前端的实际情况选分支：
 
 ```bash
 on_vps '
   iptables -S
   iptables -t nat -S
-  nft list ruleset 2>/dev/null | head -80
   ufw status verbose 2>/dev/null
+  nft list ruleset 2>/dev/null | head -80
 '
 ```
+
+#### 分支 A：`ufw` 未启用（裸 iptables）
 
 ```bash
 on_vps "
@@ -557,24 +589,60 @@ on_vps "
 "
 ```
 
-持久化按发行版选择（在 VPS 上执行）：
+持久化：
 
 ```bash
 on_vps "
   command -v netfilter-persistent >/dev/null && netfilter-persistent save
-  command -v iptables-save >/dev/null && mkdir -p /etc/iptables && iptables-save > /etc/iptables/rules.v4
-  command -v ufw >/dev/null && ufw allow ${SS_PORT}/tcp && ufw allow ${VLESS_PORT}/tcp && ufw allow ${HY2_PORT}/udp
-  command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1 && {
-    firewall-cmd --permanent --add-port=${SS_PORT}/tcp
-    firewall-cmd --permanent --add-port=${VLESS_PORT}/tcp
-    firewall-cmd --permanent --add-port=${HY2_PORT}/udp
-    firewall-cmd --permanent --add-port=${HY2_HOP_RANGE//:/-}/udp
-    firewall-cmd --reload
-  }
+  mkdir -p /etc/iptables && iptables-save > /etc/iptables/rules.v4
 "
 ```
 
-不要忘记云厂商安全组：本机无法检查，必须让用户在控制台放行同样的 TCP/UDP 端口与跳跃区间。
+#### 分支 B：`ufw` 已启用（Debian / Ubuntu 云镜像常见）
+
+**过滤**用 `ufw allow`；**改写必须写进 `/etc/ufw/before.rules`**。
+
+原因：`ufw` 启动和 `ufw reload` 都是把 `before.rules` + 自己生成的规则 + `after.rules` 拼成一个文件交给 `iptables-restore`，而 `iptables-restore` 会**先清空它要写的表**。所以手敲的 `iptables -t nat -A` 在 `ufw reload` 或重启后必丢——不是「可能丢」，是一定丢。
+
+```bash
+on_vps "
+  ufw allow ${SS_PORT}/tcp comment 'sing-box shadowtls'
+  ufw allow ${VLESS_PORT}/tcp comment 'sing-box vless'
+  ufw allow ${HY2_PORT}/udp comment 'sing-box hysteria2'
+  ufw allow ${HY2_HOP_RANGE}/udp comment 'sing-box hy2 hop'
+  grep -q 'to-ports ${HY2_PORT}' /etc/ufw/before.rules 2>/dev/null || {
+    cp -a /etc/ufw/before.rules /etc/ufw/before.rules.bak.\$(date +%s)
+    printf '*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp --dport ${HY2_HOP_RANGE} -j REDIRECT --to-ports ${HY2_PORT}\nCOMMIT\n\n' \
+      | cat - /etc/ufw/before.rules > /tmp/ufw-before && mv /tmp/ufw-before /etc/ufw/before.rules
+  }
+  ufw reload
+  iptables -t nat -S PREROUTING
+"
+```
+
+要点：
+
+- `*nat` 块必须在 `before.rules` **最顶部**（`*filter` 之前），否则 `iptables-restore` 解析顺序不对。
+- `REDIRECT` 发生在 filter 的 `INPUT` **之前**，包进到 INPUT 时目的端口已经是 `HY2_PORT`。所以 `ufw allow $HY2_PORT/udp` 本身已覆盖跳跃流量；再 allow 整个区间是冗余保险，无害。
+- 改完必须 `ufw reload`，并用 `iptables -t nat -S PREROUTING` 确认规则真在链上——只改文件不 reload 等于没改。
+
+#### 分支 C：`firewalld`
+
+```bash
+on_vps "
+  firewall-cmd --permanent --add-port=${SS_PORT}/tcp
+  firewall-cmd --permanent --add-port=${VLESS_PORT}/tcp
+  firewall-cmd --permanent --add-port=${HY2_PORT}/udp
+  firewall-cmd --permanent --add-port=${HY2_HOP_RANGE//:/-}/udp
+  firewall-cmd --permanent --direct --add-rule ipv4 nat PREROUTING 0 \
+    -p udp --dport ${HY2_HOP_RANGE//:/-} -j REDIRECT --to-ports ${HY2_PORT}
+  firewall-cmd --reload
+"
+```
+
+#### 云安全组
+
+本机无法检查，必须让用户在控制台放行同样的 TCP/UDP 端口与跳跃区间。漏了这一步的表现是「服务在听、防火墙也放行、但外部就是连不上」。
 
 ### 9. 生成三种 Shadowrocket 二维码（默认全部）
 
@@ -704,6 +772,9 @@ on_vps '
 | 降权后只查 `is-active` 和端口就收工 | 端口在听与证书是否加载无关；必须跑负向对照 + SPKI 钉死端到端（见 7b） |
 | 降权后加 `cache_file` / 写盘功能启动失败 | `DynamicUser` 隐式 `ProtectSystem=strict`，全盘只读；补 `StateDirectory=` 或 `ReadWritePaths=` |
 | 验收脚本被 `set -e` 静默截断 | `systemctl is-enabled` 对 disabled 返回 1；用 `is-active` 或加 `\|\| true` |
+| `ufw` 主机上端口跳跃不通，重启后更不通 | 跳跃 REDIRECT 写进了裸 iptables，被 `ufw reload`/重启时的 `iptables-restore` 清掉；改写到 `/etc/ufw/before.rules` 顶部的 `*nat` 块（见 8 分支 B） |
+| `ufw allow 2096/udp` 加了但跳跃仍不通 | allow 只管过滤，不管改写；必须另有 nat PREROUTING 的 REDIRECT |
+| 用 sing-box 自测 ShadowTLS 报 `plugin not found: shadow-tls` | 1.14.x 客户端已移除该插件；改用未认证 TLS 客户端打端口、比对是否返回握手站真证书（见 7b 验收③） |
 
 ## 交付物
 
