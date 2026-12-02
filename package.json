@@ -1,0 +1,25 @@
+{
+  "name": "deploying-sing-box-vps",
+  "version": "1.1.0",
+  "description": "Agent skill: deploy a three-in-one sing-box server on a VPS (Shadowsocks + ShadowTLS, Hysteria2 with port hopping, VLESS-XTLS-Vision, systemd) and emit Shadowrocket QR codes.",
+  "keywords": [
+    "pi-package",
+    "agent-skill",
+    "skill",
+    "sing-box",
+    "shadowsocks",
+    "shadowtls",
+    "hysteria2",
+    "vless",
+    "vps",
+    "shadowrocket"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xxooxxooxx/deploying-sing-box-vps.git"
+  },
+  "homepage": "https://github.com/xxooxxooxx/deploying-sing-box-vps#readme",
+  "files": [
+    "skills"
+  ]
+}
