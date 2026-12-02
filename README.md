@@ -4,6 +4,8 @@ Agent Skill — 在 VPS 上部署 sing-box 三合一入站（SS + ShadowTLS / Hy
 
 ## 安装
 
+两种方式**只选一种**。同时存在会产生同名技能冲突（`name "deploying-sing-box-vps" collision`），只有一份生效。
+
 ### Pi（推荐，作为 Pi package）
 
 ```bash
@@ -19,6 +21,8 @@ git clone https://github.com/xxooxxooxx/deploying-sing-box-vps ~/.agents/skills/
 ```
 
 技能本体在 `skills/deploying-sing-box-vps/`，`~/.agents/skills/` 是递归发现，这样放仍能被识别。其他位置同理，例如 `~/.claude/skills/deploying-sing-box-vps`。
+
+已经从手动克隆切到 `pi install` 的，记得删掉旧克隆目录（`~/.agents/skills/deploying-sing-box-vps`），否则它会盖住 pi 管理的副本，`pi update` 的更新也不会生效。
 
 也可以直接对 AI 说：安装这个 skill `https://github.com/xxooxxooxx/deploying-sing-box-vps`。
 
