@@ -33,7 +33,7 @@ git clone https://github.com/xxooxxooxx/deploying-sing-box-vps ~/.agents/skills/
 | 本机 agent 经 SSH 操作 VPS | 在 vps `xx.xx.xx.xx` 部署 sing-box |
 | agent 直接跑在 VPS 上 | 部署 sing-box |
 
-常用补充：`以动态用户身份运行`（降权，非 root）、`只部署 Hysteria2`。
+常用补充：`以动态用户身份运行`（降权，非 root）、`只部署 Hysteria2`。  
 此外也能直接生成非AI环境的SH脚本，提示词如下：
 ```
 不要使用这个技能deploying-sing-box-vps 的实际动作，
