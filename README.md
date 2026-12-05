@@ -40,6 +40,7 @@ git clone https://github.com/xxooxxooxx/deploying-sing-box-vps ~/.agents/skills/
 直接在 vps上生成一个可以给用户直接部署使用的一键脚本，
 这是 vps xx.xx.xx.xx 直接在root目录生成一个叫 sb.sh 的脚本。
 ```
+https://github.com/xxooxxooxx/sing-box-vps
 
 ## 依赖
 
